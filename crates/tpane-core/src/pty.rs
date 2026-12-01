@@ -348,6 +348,7 @@ impl Session {
         // Never call Child::wait(): even SIGKILL cannot guarantee a prompt exit.
         let reap_deadline = Instant::now() + Duration::from_millis(200);
         while self.exit_status.is_none() && Instant::now() < reap_deadline {
+            self.drain();
             match self.child.try_wait() {
                 Ok(Some(status)) => self.exit_status = Some(status),
                 Err(_) => break,
@@ -355,6 +356,20 @@ impl Session {
             }
         }
         drop(self.writer.take());
+    }
+
+    /// Discard the output nobody read. A killed process finishes exiting
+    /// only once its terminal's output has drained, so a shell whose reader
+    /// has stopped would otherwise outlast the reap and stay a zombie. Only
+    /// a killed shell's output is discarded: one that exited by itself was
+    /// reaped before, and its last words are the reader's. The master is
+    /// non-blocking by now.
+    fn drain(&self) {
+        let Some(fd) = self.master.as_raw_fd() else {
+            return;
+        };
+        let mut buffer = [0u8; 4096];
+        while unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
     }
 }
 
@@ -613,6 +628,26 @@ mod tests {
         assert_eq!(terminal.session.cwd(), None);
         drop(terminal);
         assert_gone(process);
+    }
+
+    /// A killed shell cannot finish exiting while the PTY holds output nobody
+    /// reads, as when the reader has stopped: terminating reads it away, so
+    /// the shell is reaped rather than left a zombie.
+    #[test]
+    fn terminate_reaps_the_shell_with_unread_output() {
+        let mut session = Session::spawn(Path::new(TEST_SHELL), 24, 80).unwrap();
+        let pid = session.shell_pid;
+        session
+            .write(b"sleep 1000 & printf '__%s__\\n' STARTED\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        session.terminate();
+        assert!(
+            session.exit_status.is_some(),
+            "shell not reaped: {:?}",
+            Process::read(pid).map(|p| p.zombie)
+        );
     }
 
     #[test]
