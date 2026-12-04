@@ -7,16 +7,19 @@
 //! reparents before discovery, a privileged child, or a process stuck in the
 //! kernel can escape cleanup. Only our direct child can be reaped; orphaned
 //! grandchildren are reaped by launchd or init (or a subreaper).
+//!
+//! A session holds only the PTY master and the shell's pid, and reaps the
+//! shell with `waitpid`, so it can be handed over: [`Session::detach`] gives
+//! both out without ending anything, and [`Session::adopt`] takes them up,
+//! possibly in a new process image of the same process.
 
 use anyhow::{Context, Result, ensure};
-use portable_pty::{
-    Child, CommandBuilder, ExitStatus, MasterPty, PtyPair, PtySize, native_pty_system,
-};
+use portable_pty::{CommandBuilder, ExitStatus, PtyPair, PtySize, native_pty_system};
 use std::collections::HashMap;
 use std::ffi::OsString;
 #[cfg(test)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use crate::process::{self, Process};
@@ -51,9 +54,8 @@ impl Command {
 }
 
 pub struct Session {
-    master: Box<dyn MasterPty + Send>,
-    writer: Option<Box<dyn Write + Send>>,
-    child: Box<dyn Child + Send + Sync>,
+    /// CLOEXEC. `None` only while [`Session::detach`] hands it out.
+    master: Option<OwnedFd>,
     shell_pid: libc::pid_t,
     known: HashMap<libc::pid_t, Process>,
     exit_status: Option<ExitStatus>,
@@ -78,8 +80,12 @@ impl Session {
     pub fn spawn_command(spec: &Command, rows: u16, cols: u16) -> Result<Self> {
         let size = size(rows, cols)?;
         let pair = open_pty(size)?;
-        // Acquire this before spawning so a writer failure cannot orphan a child.
-        let writer = pair.master.take_writer().context("opening PTY writer")?;
+        // Acquire this before spawning so a failure cannot orphan a child.
+        let master = duplicate(
+            pair.master
+                .as_raw_fd()
+                .context("PTY has no file descriptor")?,
+        )?;
         let shell = &spec.program;
         let mut command = CommandBuilder::new(shell);
         command.args(&spec.args);
@@ -138,19 +144,57 @@ impl Session {
             .with_context(|| format!("spawning login shell {}", shell.display()))?;
         drop(pair.slave); // Retaining a slave prevents readers from seeing EOF.
         let shell_pid = child.process_id().expect("a PTY child has a PID") as libc::pid_t;
+        // A std::process::Child: dropping it neither kills nor waits. The
+        // shell is reaped by pid, like an adopted one. Our duplicate keeps
+        // the master open.
+        drop(child);
+        drop(pair.master);
+        Ok(Self::adopt(master, shell_pid, None))
+    }
+
+    /// A session over a PTY master and the shell `pid` on its slave, which
+    /// must be a child of this process: running, or exited and not reaped,
+    /// unless `exited` is its status, reaped earlier. An exited session is
+    /// not terminated again; a running one is, like a spawned one.
+    pub fn adopt(master: OwnedFd, pid: libc::pid_t, exited: Option<ExitStatus>) -> Self {
         let mut known = HashMap::new();
-        if let Some(process) = Process::read(shell_pid) {
-            known.insert(shell_pid, process);
+        if exited.is_none()
+            && let Some(process) = Process::read(pid)
+        {
+            known.insert(pid, process);
         }
-        Ok(Self {
-            master: pair.master,
-            writer: Some(writer),
-            child,
-            shell_pid,
+        Self {
+            master: Some(master),
+            shell_pid: pid,
             known,
-            exit_status: None,
-            terminated: false,
-        })
+            terminated: exited.is_some(),
+            exit_status: exited,
+        }
+    }
+
+    /// Gives out the PTY master and the shell's pid without ending anything:
+    /// no signal, no EOF, the master stays open (CLOEXEC set, possibly
+    /// non-blocking). The shell stays this process's child. If it was
+    /// already reaped, its orphaned jobs are terminated first, as on exit.
+    pub fn detach(mut self) -> (OwnedFd, libc::pid_t) {
+        if self.exit_status.is_some() {
+            self.terminate();
+        }
+        self.terminated = true;
+        let master = self.master.take().expect("the master is held until detach");
+        (master, self.shell_pid)
+    }
+
+    fn fd(&self) -> RawFd {
+        self.master
+            .as_ref()
+            .expect("the master is held until detach")
+            .as_raw_fd()
+    }
+
+    /// The shell's status once reaped.
+    pub fn exit_status(&self) -> Option<&ExitStatus> {
+        self.exit_status.as_ref()
     }
 
     pub fn cwd(&self) -> Option<PathBuf> {
@@ -179,23 +223,18 @@ impl Session {
         {
             return false;
         }
-        let Some(fd) = self.master.as_raw_fd() else {
-            return true;
-        };
-        let foreground = unsafe { libc::tcgetpgrp(fd) };
+        let foreground = unsafe { libc::tcgetpgrp(self.fd()) };
         foreground <= 0 || foreground != self.shell_pid
     }
 
     #[cfg(test)]
     pub fn reader(&self) -> Result<Box<dyn Read + Send>> {
-        self.master.try_clone_reader().context("cloning PTY reader")
+        Ok(Box::new(std::fs::File::from(duplicate(self.fd())?)))
     }
 
     /// The transport duplicates this descriptor and owns its asynchronous I/O.
-    pub fn raw_fd(&self) -> Result<std::os::fd::RawFd> {
-        self.master
-            .as_raw_fd()
-            .context("PTY has no file descriptor")
+    pub fn raw_fd(&self) -> Result<RawFd> {
+        Ok(self.fd())
     }
 
     pub fn pid(&self) -> libc::pid_t {
@@ -204,22 +243,28 @@ impl Session {
 
     #[cfg(test)]
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .as_mut()
-            .expect("writer exists until drop")
+        std::fs::File::from(duplicate(self.fd())?)
             .write_all(bytes)
             .context("writing to PTY")
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        self.master
-            .resize(size(rows, cols)?)
-            .context("resizing PTY")
+        let size = size(rows, cols)?;
+        let size = libc::winsize {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.pixel_width,
+            ws_ypixel: size.pixel_height,
+        };
+        if unsafe { libc::ioctl(self.fd(), libc::TIOCSWINSZ, &size) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("resizing PTY");
+        }
+        Ok(())
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         if self.exit_status.is_none() {
-            self.exit_status = self.child.try_wait().context("polling login shell")?;
+            self.exit_status = wait(self.shell_pid).context("polling login shell")?;
             if self.exit_status.is_some() {
                 // Retain identities immediately after reaping, while orphaned
                 // jobs still identify this session. Future cleanup uses these
@@ -304,15 +349,14 @@ impl Session {
         if std::mem::replace(&mut self.terminated, true) {
             return;
         }
-        // portable-pty's writer Drop writes newline + VEOF. A full/stopped PTY
-        // can block that write forever. Duplicates share these file status flags;
-        // change them only now, when the session is shutting down.
-        if let Some(fd) = self.master.as_raw_fd() {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags != -1 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
+        // Draining must not block on a PTY nobody writes. Duplicates share
+        // these file status flags; change them only now, when the session is
+        // shutting down.
+        let fd = self.fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags != -1 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
 
@@ -334,7 +378,7 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             if self.exit_status.is_none()
-                && let Ok(Some(status)) = self.child.try_wait()
+                && let Ok(Some(status)) = wait(self.shell_pid)
             {
                 self.exit_status = Some(status);
             }
@@ -345,17 +389,16 @@ impl Session {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.signal_known(libc::SIGKILL);
-        // Never call Child::wait(): even SIGKILL cannot guarantee a prompt exit.
+        // Never wait blocking: even SIGKILL cannot guarantee a prompt exit.
         let reap_deadline = Instant::now() + Duration::from_millis(200);
         while self.exit_status.is_none() && Instant::now() < reap_deadline {
             self.drain();
-            match self.child.try_wait() {
+            match wait(self.shell_pid) {
                 Ok(Some(status)) => self.exit_status = Some(status),
                 Err(_) => break,
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        drop(self.writer.take());
     }
 
     /// Discard the output nobody read. A killed process finishes exiting
@@ -365,12 +408,38 @@ impl Session {
     /// reaped before, and its last words are the reader's. The master is
     /// non-blocking by now.
     fn drain(&self) {
-        let Some(fd) = self.master.as_raw_fd() else {
-            return;
-        };
+        let fd = self.fd();
         let mut buffer = [0u8; 4096];
         while unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
     }
+}
+
+/// Reaps the child `pid` if it has exited, without blocking.
+fn wait(pid: libc::pid_t) -> std::io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut status = 0;
+    loop {
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => return Ok(None),
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Ok(Some(std::process::ExitStatus::from_raw(status).into())),
+        }
+    }
+}
+
+/// A CLOEXEC duplicate of `fd`.
+fn duplicate(fd: RawFd) -> Result<OwnedFd> {
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error()).context("duplicating the PTY master");
+    }
+    // SAFETY: the descriptor was just created and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
 fn open_pty(size: PtySize) -> Result<PtyPair> {
@@ -672,7 +741,7 @@ mod tests {
         let terminal = Terminal::new();
         let shell = Process::read(terminal.session.shell_pid).unwrap();
         shell.signal(libc::SIGSTOP);
-        let fd = terminal.session.master.as_raw_fd().unwrap();
+        let fd = terminal.session.fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert_ne!(flags, -1);
         assert_eq!(

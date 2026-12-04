@@ -3,11 +3,13 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+use std::os::fd::AsRawFd;
 use tokio::{sync::mpsc, time::timeout};
+
 use tpane_core::{
-    Command, ExitStatus, Frame, InputEvent, Key, KeyEvent, Modifiers, MouseAction, MouseButton,
-    MouseEvent, ScreenModel, Size, Terminal, TerminalEvent, TerminalOptions, Viewer,
-    frame::MouseTracking,
+    AdoptOptions, Command, Detached, ExitStatus, Frame, InputEvent, Key, KeyEvent, Modifiers,
+    MouseAction, MouseButton, MouseEvent, ScreenModel, Size, Terminal, TerminalEvent,
+    TerminalOptions, Viewer, engine::Engine, frame::MouseTracking,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -500,4 +502,226 @@ async fn frames_serialize_compactly_and_round_trip() {
     // Default blanks are trimmed: a 40x6 screen with a few short lines.
     assert!(json.len() < 1500, "{} bytes: {json}", json.len());
     assert!(json.contains(r#""bold":true"#), "{json}");
+}
+
+/// Waits until `line` is on the screen and the shell is back at its prompt.
+async fn settled(terminal: &Terminal, line: &str) -> String {
+    screen_until(terminal, |text| {
+        has_line(text, line)
+            && text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::trim_end)
+                == Some("$")
+    })
+    .await
+}
+
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Types into a detached terminal's PTY, as a user would.
+fn write_master(detached: &Detached, bytes: &[u8]) {
+    let written = unsafe {
+        libc::write(
+            detached.master.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    assert_eq!(written, bytes.len() as isize);
+}
+
+fn count_lines(text: &str, line: &str) -> usize {
+    text.lines()
+        .filter(|candidate| candidate.trim_end() == line)
+        .count()
+}
+
+async fn exited(events: &mut mpsc::UnboundedReceiver<TerminalEvent>) -> ExitStatus {
+    timeout(WAIT, async {
+        loop {
+            if let TerminalEvent::Exited(status) = events.recv().await.unwrap() {
+                return status;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_and_adopt_keep_the_shell_its_screen_and_modes() {
+    let size = Size::new(40, 8);
+    let (terminal, _events) = start(size).await;
+    let mut viewer = terminal.attach().unwrap();
+    let mut model = ScreenModel::default();
+    type_text(&terminal, "for i in $(seq 1 30); do echo row$i; done\r");
+    settled(&terminal, "row30").await;
+    type_text(
+        &terminal,
+        "printf '\\e[?2004h\\e[?1000h\\e[?1006h\\e]2;my title\\a'; echo modes-set\r",
+    );
+    settled(&terminal, "modes-set").await;
+    let before = until(&mut viewer, &mut model, |model, frame| {
+        frame.title == "my title" && model.text().lines().last().map(str::trim_end) == Some("$")
+    })
+    .await;
+    let screen = terminal.screen_text().await.unwrap();
+    let all = terminal.scrollback_text().await.unwrap();
+    assert!(has_line(&all, "row1"), "{all}");
+
+    let detached = terminal.detach().await.unwrap();
+    let pid = detached.state.pid;
+    assert_eq!(pid as u32, terminal.pid());
+    assert_eq!(detached.state.size, size);
+    assert_eq!(detached.state.exited, None);
+    let flags = unsafe { libc::fcntl(detached.master.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    // The old handle is done; the shell is not.
+    assert!(viewer.next().await.is_none());
+    assert!(terminal.input(ctrl('c')).is_err());
+    assert!(terminal.screen_text().await.is_err());
+    assert!(terminal.detach().await.is_err());
+    terminal.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(alive(pid));
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&detached.state).unwrap();
+        let state: tpane_core::DetachedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(state, detached.state);
+    }
+
+    let (terminal, mut events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    assert_eq!(terminal.pid(), pid as u32);
+    assert_eq!(terminal.screen_text().await.unwrap(), screen);
+    assert_eq!(terminal.scrollback_text().await.unwrap(), all);
+    let mut viewer = terminal.attach().unwrap();
+    let mut model = ScreenModel::default();
+    let first = until(&mut viewer, &mut model, |_, _| true).await;
+    assert!(first.full);
+    assert_eq!(first.title, "my title");
+    assert_eq!(first.modes, before.modes);
+    assert!(first.modes.bracketed_paste);
+    assert_eq!(first.modes.mouse, MouseTracking::Normal);
+    assert_eq!(first.cursor, before.cursor);
+    assert_eq!(model.text(), screen.trim_end());
+
+    type_text(&terminal, "echo again\r");
+    settled(&terminal, "again").await;
+    assert!(has_line(
+        &terminal.screen_text().await.unwrap(),
+        "$ echo again"
+    ));
+    type_text(&terminal, "exit 7\r");
+    let status = timeout(WAIT, terminal.wait()).await.unwrap().unwrap();
+    assert_eq!(status.code, Some(7));
+    assert_eq!(exited(&mut events).await, status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_while_detached_arrives_once_after_the_alternate_screen() {
+    let size = Size::new(40, 8);
+    let (terminal, _events) = start(size).await;
+    type_text(&terminal, "for i in $(seq 1 20); do echo row$i; done\r");
+    settled(&terminal, "row20").await;
+    type_text(
+        &terminal,
+        "printf '\\e[?1049h\\e[Hfull\\e[3;3Hscreen'; read x; printf '\\e[?1049l'; echo got-$x\r",
+    );
+    let alt = screen_until(&terminal, |text| {
+        has_line(text, "full") && text.contains("  screen")
+    })
+    .await;
+    let detached = terminal.detach().await.unwrap();
+    // The snapshot alone restores the alternate screen.
+    let mut engine = Engine::new(size.cols, size.rows).unwrap();
+    engine.prime(&detached.state.snapshot);
+    assert_eq!(engine.screen_text().unwrap(), alt);
+    assert!(
+        engine
+            .terminal
+            .mode(tpane_core::vt::terminal::Mode::ALT_SCREEN_SAVE)
+            .unwrap()
+    );
+
+    // The shell reads, echoes, leaves the alternate screen and prints, all
+    // while nobody reads its PTY.
+    write_master(&detached, b"abc\r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (terminal, _events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    settled(&terminal, "got-abc").await;
+    let all = terminal.scrollback_text().await.unwrap();
+    assert_eq!(count_lines(&all, "got-abc"), 1, "{all}");
+    for n in 1..=20 {
+        assert_eq!(count_lines(&all, &format!("row{n}")), 1, "row{n} in {all}");
+    }
+    assert_eq!(count_lines(&all, "full"), 0, "{all}");
+    terminal.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_adopt_twice_and_report_an_exit_while_detached() {
+    let size = Size::new(30, 6);
+    let (terminal, _events) = start(size).await;
+    type_text(&terminal, "echo first\r");
+    settled(&terminal, "first").await;
+    let screen = terminal.screen_text().await.unwrap();
+
+    let detached = terminal.detach().await.unwrap();
+    let pid = detached.state.pid;
+    let (terminal, _events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    assert_eq!(terminal.screen_text().await.unwrap(), screen);
+    type_text(&terminal, "echo second\r");
+    settled(&terminal, "second").await;
+    let screen = terminal.screen_text().await.unwrap();
+
+    let detached = terminal.detach().await.unwrap();
+    assert_eq!(detached.state.pid, pid);
+    write_master(&detached, b"echo third; exit 5\r");
+    // Let the shell exit; nobody reaps it meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut engine = Engine::new(size.cols, size.rows).unwrap();
+    engine.prime(&detached.state.snapshot);
+    assert_eq!(engine.screen_text().unwrap(), screen);
+
+    let (terminal, mut events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    let status = exited(&mut events).await;
+    assert_eq!(
+        status,
+        ExitStatus {
+            code: Some(5),
+            signal: None
+        }
+    );
+    assert_eq!(
+        timeout(WAIT, terminal.wait()).await.unwrap().unwrap(),
+        status
+    );
+    let all = terminal.scrollback_text().await.unwrap();
+    for line in ["first", "second", "third"] {
+        assert_eq!(count_lines(&all, line), 1, "{line} in {all}");
+    }
+    assert!(!alive(pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exit_reported_before_the_detach_is_reported_again() {
+    let (terminal, mut events) = start(Size::new(30, 6)).await;
+    type_text(&terminal, "echo bye; exit 3\r");
+    let status = exited(&mut events).await;
+    assert_eq!(status.code, Some(3));
+    let screen = terminal.screen_text().await.unwrap();
+    let detached = terminal.detach().await.unwrap();
+    assert_eq!(detached.state.exited, Some(status.clone()));
+    let (terminal, mut events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    assert_eq!(exited(&mut events).await, status);
+    assert_eq!(terminal.exit_status(), Some(status));
+    assert_eq!(terminal.screen_text().await.unwrap(), screen);
+    // Input to an exited terminal is ignored, as before.
+    terminal.input(ctrl('c')).unwrap();
+    terminal.shutdown().await;
 }

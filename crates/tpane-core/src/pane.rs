@@ -1,5 +1,6 @@
 use std::{
     io::Write,
+    os::fd::OwnedFd,
     time::{Duration, Instant},
 };
 
@@ -8,9 +9,9 @@ use libghostty_vt::{screen::Screen, terminal::ScrollViewport};
 
 use crate::{
     Id,
-    bus::Bus,
+    bus::{Bus, Control, PtyEvent},
     engine::Engine,
-    event::{InputEvent, MouseAction, MouseButton, MouseEvent},
+    event::{InputEvent, MouseAction, MouseButton, MouseEvent, Size},
     frame::Frame,
     input::{self, Input},
     process_watch::ProcessWatch,
@@ -21,12 +22,15 @@ use crate::{
 };
 
 pub struct Pane {
+    id: Id,
+    /// For resuming reading after [`Pane::stop_reading`].
+    pty: tokio::sync::mpsc::Sender<PtyEvent>,
     selection: SelectionState,
     renderer: Renderer,
     input: Input,
     engine: Engine,
     writer: Writer,
-    _tasks: transport::Tasks,
+    tasks: transport::Tasks,
     pub session: Session,
     exit_code: Option<u8>,
     eof: bool,
@@ -51,15 +55,17 @@ impl Pane {
         let mut input = Input::new()?;
         input.set_cell_size(cell.0, cell.1);
         let session = Session::spawn_command(command, rows, cols)?;
-        let connection = transport::connect(session.raw_fd()?, id, bus)?;
+        let connection = transport::connect(session.raw_fd()?, id, bus.clone())?;
         watch.watch(session.pid(), id)?;
         Ok(Self {
+            id,
+            pty: bus.pty,
             selection: SelectionState::default(),
             renderer,
             input,
             engine,
             writer: connection.writer,
-            _tasks: connection.tasks,
+            tasks: connection.tasks,
             session,
             exit_code: None,
             eof: false,
@@ -68,6 +74,98 @@ impl Pane {
             exit_reported: None,
             geometry: (cols, rows, cell.0, cell.1),
         })
+    }
+
+    /// A pane over an adopted session (see [`Session::adopt`]), its
+    /// emulator primed with `snapshot` (see [`Engine::snapshot`]).
+    /// `exit_code` is the shell's when the session was adopted after it was
+    /// reaped; such a pane only shows what is left in the PTY. Otherwise the
+    /// shell is watched, and an exit that happened before is reported on the
+    /// bus like a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt(
+        mut session: Session,
+        id: Id,
+        size: Size,
+        snapshot: &[u8],
+        scrollback_bytes: usize,
+        exit_code: Option<u8>,
+        bus: Bus,
+        watch: &mut ProcessWatch,
+    ) -> Result<Self> {
+        let (cols, rows) = (size.cols.max(1), size.rows.max(1));
+        let mut engine = Engine::new(cols, rows)?;
+        engine.resize(cols, rows, size.cell_width, size.cell_height)?;
+        engine
+            .terminal
+            .set_scrollback_max_bytes(Some(scrollback_bytes))?;
+        engine.prime(snapshot);
+        let renderer = Renderer::new()?;
+        let mut input = Input::new()?;
+        input.set_cell_size(size.cell_width, size.cell_height);
+        let connection = transport::connect(session.raw_fd()?, id, bus.clone())?;
+        if exit_code.is_none() {
+            watch.watch(session.pid(), id)?;
+            // An exit before the watch began may not be reported by it.
+            if session.try_wait()?.is_some() {
+                let _ = bus.control.send(Control::ChildExited(id));
+            }
+        }
+        Ok(Self {
+            id,
+            pty: bus.pty,
+            selection: SelectionState::default(),
+            renderer,
+            input,
+            engine,
+            writer: connection.writer,
+            tasks: connection.tasks,
+            session,
+            exit_code,
+            eof: false,
+            close_at: None,
+            retry_at: None,
+            exit_reported: None,
+            geometry: (cols, rows, size.cell_width, size.cell_height),
+        })
+    }
+
+    pub fn size(&self) -> Size {
+        let (cols, rows, cell_width, cell_height) = self.geometry;
+        Size {
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        }
+    }
+
+    /// Stops reading the PTY; see [`transport::Tasks::stop_reading`].
+    pub fn stop_reading(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.tasks.stop_reading()
+    }
+
+    /// Reads the PTY again after [`Pane::stop_reading`].
+    pub fn resume_reading(&mut self) -> Result<()> {
+        self.tasks
+            .resume_reading(self.session.raw_fd()?, self.id, self.pty.clone())
+    }
+
+    /// Ends the pane without ending its session; see [`Session::detach`].
+    /// Input queued for the PTY is written first, for at most `flush`; what
+    /// it does not take by then is dropped. Returns whether all was written.
+    pub async fn detach(self, flush: Duration) -> (OwnedFd, libc::pid_t, bool) {
+        let Self {
+            writer,
+            mut tasks,
+            session,
+            ..
+        } = self;
+        drop(writer);
+        let flushed = tasks.finish_writing(flush).await;
+        drop(tasks);
+        let (master, pid) = session.detach();
+        (master, pid, flushed)
     }
 
     pub fn output(&mut self, bytes: &[u8]) -> Result<()> {

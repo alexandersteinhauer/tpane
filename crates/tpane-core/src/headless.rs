@@ -34,9 +34,20 @@
 //! stays readable and viewable. Dropping the last [`Terminal`] handle, or
 //! [`Terminal::shutdown`], ends the owner thread, terminating the shell and
 //! its jobs if still running; viewers then get `None`.
+//!
+//! # Handing over
+//!
+//! [`Terminal::detach`] ends the owner thread without ending the shell and
+//! hands out its PTY, pid and a VT snapshot of the screen as [`Detached`];
+//! [`Terminal::adopt`] makes a terminal of them again, in this process or,
+//! after `execve`, in its new image (the shell stays its child; clear
+//! `FD_CLOEXEC` on the master first). Output is neither lost nor repeated:
+//! what the terminal had read is in the snapshot, the rest is still in the
+//! PTY for the adopter.
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    os::fd::OwnedFd,
     path::PathBuf,
     sync::{
         Arc,
@@ -46,6 +57,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
     sync::{mpsc, oneshot, watch},
@@ -58,7 +71,7 @@ use crate::{
     frame::Frame,
     pane::Pane,
     process_watch::ProcessWatch,
-    pty::Command,
+    pty::{Command, Session},
     render::FrameMeta,
 };
 
@@ -69,6 +82,8 @@ pub const MAX_QUEUED_FRAMES: usize = 16;
 pub const SYNC_HOLD: Duration = Duration::from_millis(500);
 
 const PANE: crate::Id = 1;
+/// How long [`Terminal::detach`] waits for the PTY to take queued input.
+const DETACH_FLUSH: Duration = Duration::from_millis(500);
 
 pub struct TerminalOptions {
     pub command: Command,
@@ -107,9 +122,74 @@ pub enum TerminalEvent {
 /// How the shell ended. `code` is `None` when it could not be reaped in time
 /// (the PTY closed first); `signal` names a terminating signal.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ExitStatus {
     pub code: Option<u32>,
     pub signal: Option<String>,
+}
+
+impl ExitStatus {
+    fn new(status: Option<&portable_pty::ExitStatus>) -> Self {
+        Self {
+            code: status.map(portable_pty::ExitStatus::exit_code),
+            signal: status.and_then(|status| status.signal().map(str::to_owned)),
+        }
+    }
+
+    fn to_pty(&self) -> portable_pty::ExitStatus {
+        match &self.signal {
+            Some(signal) => portable_pty::ExitStatus::with_signal(signal),
+            None => portable_pty::ExitStatus::with_exit_code(self.code.unwrap_or(1)),
+        }
+    }
+}
+
+/// A terminal handed out by [`Terminal::detach`], for [`Terminal::adopt`].
+#[derive(Debug)]
+pub struct Detached {
+    /// The PTY master. `FD_CLOEXEC` is set; it may be non-blocking. Nothing
+    /// else in this process holds the master open.
+    pub master: OwnedFd,
+    pub state: DetachedState,
+}
+
+/// Everything of a [`Detached`] terminal but its PTY master; with the
+/// `serde` feature it (de)serializes, e.g. to pass it across `execve`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct DetachedState {
+    /// The shell, a child of this process. Unless `exited`, it is running
+    /// or exited and not reaped yet: the adopter detects and reaps it.
+    pub pid: i32,
+    /// The PTY's and the snapshot's size.
+    pub size: Size,
+    /// The shell's status if it had been reaped (its orphaned jobs were
+    /// terminated then). It may or may not have been reported as
+    /// [`TerminalEvent::Exited`] before the detach; the adopter reports it.
+    pub exited: Option<ExitStatus>,
+    /// VT bytes restoring the screen in a fresh emulator of `size`; see
+    /// [`crate::engine::Engine::snapshot`] for what they restore. They hold
+    /// everything read from the PTY, nothing that was not.
+    pub snapshot: Vec<u8>,
+}
+
+pub struct AdoptOptions {
+    pub detached: Detached,
+    /// Scrollback limit in bytes; Ghostty prunes whole pages.
+    pub scrollback_bytes: usize,
+    /// The runtime for PTY I/O tasks; the current one if `None`.
+    pub runtime: Option<Handle>,
+}
+
+impl AdoptOptions {
+    /// 4 MiB of scrollback, the current runtime.
+    pub fn new(detached: Detached) -> Self {
+        Self {
+            detached,
+            scrollback_bytes: 4 * 1024 * 1024,
+            runtime: None,
+        }
+    }
 }
 
 enum Request {
@@ -124,6 +204,7 @@ enum Request {
         scrollback: bool,
         reply: oneshot::Sender<Result<String>>,
     },
+    Hand(oneshot::Sender<Result<Detached>>),
     Shutdown,
 }
 
@@ -162,13 +243,50 @@ impl Terminal {
     pub async fn spawn(
         options: TerminalOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<TerminalEvent>)> {
-        let runtime = match options.runtime.clone() {
-            Some(runtime) => runtime,
-            None => Handle::try_current().context("Terminal::spawn needs a Tokio runtime")?,
-        };
-        if runtime.runtime_flavor() == RuntimeFlavor::CurrentThread {
-            bail!("Terminal::spawn needs a multi-thread Tokio runtime for PTY I/O");
-        }
+        let runtime = runtime(options.runtime.clone())?;
+        Self::launch(runtime, move |events, exit| {
+            Owner::start(options, events, exit)
+        })
+        .await
+    }
+
+    /// Takes up a [`Detached`] terminal: its shell, PTY and, through the
+    /// snapshot, its screen (without answering the snapshot's queries).
+    /// Then everything is as after [`Terminal::spawn`]: viewers start with
+    /// a full frame, and the shell's exit is detected, reaped and reported,
+    /// also an exit before the adoption. A shell reaped before the detach
+    /// is reported as [`TerminalEvent::Exited`] at once; what is left in the
+    /// PTY is still shown. If the adoption fails, the shell and its jobs
+    /// are terminated: nothing else could own them.
+    pub async fn adopt(
+        options: AdoptOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<TerminalEvent>)> {
+        let AdoptOptions {
+            detached: Detached { master, state },
+            scrollback_bytes,
+            runtime: handle,
+        } = options;
+        let session = Session::adopt(
+            master,
+            state.pid,
+            state.exited.as_ref().map(ExitStatus::to_pty),
+        );
+        let runtime = runtime(handle)?;
+        Self::launch(runtime, move |events, exit| {
+            Owner::adopt(session, state, scrollback_bytes, events, exit)
+        })
+        .await
+    }
+
+    async fn launch(
+        runtime: Handle,
+        owner: impl FnOnce(
+            mpsc::UnboundedSender<TerminalEvent>,
+            watch::Sender<Option<ExitStatus>>,
+        ) -> Result<Owner>
+        + Send
+        + 'static,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<TerminalEvent>)> {
         let (requests, receiver) = mpsc::unbounded_channel();
         let (events, event_receiver) = mpsc::unbounded_channel();
         let (exit_sender, exit) = watch::channel(None);
@@ -181,7 +299,7 @@ impl Terminal {
                 let _done = Done(done_sender);
                 let thread_runtime = runtime.clone();
                 thread_runtime.block_on(async move {
-                    let owner = match Owner::start(options, events, exit_sender) {
+                    let owner = match owner(events, exit_sender) {
                         Ok(owner) => owner,
                         Err(error) => {
                             let _ = ready.send(Err(error));
@@ -267,6 +385,29 @@ impl Terminal {
         Ok(status.clone().expect("waited for an exit status"))
     }
 
+    /// Ends the owner thread without ending the shell, and hands out the
+    /// shell, its PTY and a snapshot of the screen for [`Terminal::adopt`].
+    /// Nothing is killed, signalled or closed, and no EOF is written. Input
+    /// sent before is written to the PTY first, if it takes it within half a
+    /// second (else the rest is dropped, reported as an error event). Output
+    /// read from the PTY is in the snapshot; output not read yet stays in
+    /// the PTY. Afterwards every handle's calls fail and viewers end, as
+    /// after [`Terminal::shutdown`].
+    ///
+    /// Fails if the terminal is shut down (or detached), or if the snapshot
+    /// cannot be taken; then the terminal keeps running. Dropping the
+    /// future after the owner began detaching terminates the shell.
+    pub async fn detach(&self) -> Result<Detached> {
+        let (reply, result) = oneshot::channel();
+        self.request(Request::Hand(reply))?;
+        let detached = result
+            .await
+            .map_err(|_| anyhow!("terminal is shut down"))??;
+        let mut done = self.inner.done.clone();
+        let _ = done.wait_for(|done| *done).await;
+        Ok(detached)
+    }
+
     /// Terminates the shell and its jobs if still running and ends the
     /// owner thread, waiting for both.
     pub async fn shutdown(&self) {
@@ -281,6 +422,17 @@ impl Terminal {
             .send(request)
             .map_err(|_| anyhow!("terminal is shut down"))
     }
+}
+
+fn runtime(runtime: Option<Handle>) -> Result<Handle> {
+    let runtime = match runtime {
+        Some(runtime) => runtime,
+        None => Handle::try_current().context("a terminal needs a Tokio runtime")?,
+    };
+    if runtime.runtime_flavor() == RuntimeFlavor::CurrentThread {
+        bail!("a terminal needs a multi-thread Tokio runtime for PTY I/O");
+    }
+    Ok(runtime)
 }
 
 /// Pulls frames for one viewer. Dropping it detaches.
@@ -323,6 +475,7 @@ struct Owner {
     pane: Pane,
     watch: ProcessWatch,
     data: mpsc::Receiver<PtyEvent>,
+    data_open: bool,
     control: mpsc::UnboundedReceiver<Control>,
     events: mpsc::UnboundedSender<TerminalEvent>,
     exit: watch::Sender<Option<ExitStatus>>,
@@ -359,10 +512,54 @@ impl Owner {
         pane.engine_mut()
             .terminal
             .set_scrollback_max_bytes(Some(options.scrollback_bytes))?;
-        Ok(Self {
+        Ok(Self::new(pane, watch, data, control, events, exit))
+    }
+
+    fn adopt(
+        session: Session,
+        state: DetachedState,
+        scrollback_bytes: usize,
+        events: mpsc::UnboundedSender<TerminalEvent>,
+        exit: watch::Sender<Option<ExitStatus>>,
+    ) -> Result<Self> {
+        let (bus, data, control) = bus::channel();
+        let mut watch = ProcessWatch::new(bus.clone())?;
+        let exit_code = state
+            .exited
+            .as_ref()
+            .map(|status| status.code.unwrap_or(0).min(255) as u8);
+        let pane = Pane::adopt(
+            session,
+            PANE,
+            state.size,
+            &state.snapshot,
+            scrollback_bytes,
+            exit_code,
+            bus,
+            &mut watch,
+        )?;
+        let mut owner = Self::new(pane, watch, data, control, events, exit);
+        if let Some(status) = state.exited {
+            owner.exited = true;
+            owner.exit.send_replace(Some(status.clone()));
+            let _ = owner.events.send(TerminalEvent::Exited(status));
+        }
+        Ok(owner)
+    }
+
+    fn new(
+        pane: Pane,
+        watch: ProcessWatch,
+        data: mpsc::Receiver<PtyEvent>,
+        control: mpsc::UnboundedReceiver<Control>,
+        events: mpsc::UnboundedSender<TerminalEvent>,
+        exit: watch::Sender<Option<ExitStatus>>,
+    ) -> Self {
+        Self {
             pane,
             watch,
             data,
+            data_open: true,
             control,
             events,
             exit,
@@ -372,7 +569,7 @@ impl Owner {
             meta: None,
             changed: true,
             sync_since: None,
-        })
+        }
     }
 
     fn pid(&self) -> u32 {
@@ -380,11 +577,42 @@ impl Owner {
     }
 
     async fn run(mut self, mut requests: mpsc::UnboundedReceiver<Request>) {
+        loop {
+            match self.serve(&mut requests).await {
+                Ok(None) => break,
+                Ok(Some(reply)) => {
+                    // A caller that is gone has nothing to take the shell.
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    match self.prepare_detach().await {
+                        Ok(snapshot) => return self.detach(snapshot, reply).await,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = self.events.send(TerminalEvent::Error(format!("{error:#}")));
+                    break;
+                }
+            }
+        }
+        let _ = self.watch.unwatch(self.pane.session.pid());
+        self.pane.session.terminate();
+    }
+
+    /// Serves requests and PTY events until a shutdown (`None`) or a detach
+    /// request.
+    async fn serve(
+        &mut self,
+        requests: &mut mpsc::UnboundedReceiver<Request>,
+    ) -> Result<Option<oneshot::Sender<Result<Detached>>>> {
         let mut batch = Vec::with_capacity(64);
-        let mut data_open = true;
-        let result: Result<()> = async {
+        {
             loop {
-                let wanted = self.changed && self.viewers.values().any(|slot| slot.waiting.is_some());
+                let wanted =
+                    self.changed && self.viewers.values().any(|slot| slot.waiting.is_some());
                 let sync_until = self.sync_since.map(|since| since + SYNC_HOLD);
                 let render = wanted && sync_until.is_none_or(|until| Instant::now() >= until);
                 let deadline = (!self.exited)
@@ -394,13 +622,14 @@ impl Owner {
                 tokio::select! {
                     biased;
                     request = requests.recv() => match request {
-                        None | Some(Request::Shutdown) => return Ok(()),
+                        None | Some(Request::Shutdown) => return Ok(None),
+                        Some(Request::Hand(reply)) => return Ok(Some(reply)),
                         Some(request) => self.request(request)?,
                     },
                     Some(event) = self.control.recv() => self.pane_control(event)?,
-                    count = self.data.recv_many(&mut batch, 64), if data_open => {
+                    count = self.data.recv_many(&mut batch, 64), if self.data_open => {
                         if count == 0 {
-                            data_open = false;
+                            self.data_open = false;
                         }
                         for event in batch.drain(..) {
                             self.data(event)?;
@@ -414,12 +643,79 @@ impl Owner {
                 }
             }
         }
-        .await;
-        if let Err(error) = result {
-            let _ = self.events.send(TerminalEvent::Error(format!("{error:#}")));
+    }
+
+    /// Stops reading the PTY, takes in everything read, and snapshots the
+    /// screen. On failure, reads again.
+    async fn prepare_detach(&mut self) -> Result<Vec<u8>> {
+        let mut result = Ok(());
+        if let Some(mut reader) = self.pane.stop_reading() {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = self.data.recv(), if self.data_open => match event {
+                        Some(event) if result.is_ok() => result = self.data(event),
+                        Some(_) => {}
+                        None => self.data_open = false,
+                    },
+                    _ = &mut reader => break,
+                }
+            }
         }
+        while let Ok(event) = self.data.try_recv() {
+            if result.is_ok() {
+                result = self.data(event);
+            }
+        }
+        let result = result.and_then(|()| self.pane.engine().snapshot());
+        if result.is_err() {
+            // The snapshot may have cleared the dirty flags.
+            for slot in self.viewers.values_mut() {
+                slot.behind = true;
+                slot.queue.clear();
+            }
+            if let Err(error) = self.pane.resume_reading() {
+                let _ = self.events.send(TerminalEvent::Error(format!(
+                    "reading the PTY again after a failed detach: {error:#}"
+                )));
+            }
+        }
+        result
+    }
+
+    /// Hands the shell and PTY to `reply`, without ending either.
+    async fn detach(mut self, snapshot: Vec<u8>, reply: oneshot::Sender<Result<Detached>>) {
+        let exited = if self.exited {
+            self.exit.borrow().clone()
+        } else {
+            // Reaped now or before: the adopter could not reap it.
+            match self.pane.session.try_wait() {
+                Ok(Some(status)) => Some(ExitStatus::new(Some(&status))),
+                _ => None,
+            }
+        };
         let _ = self.watch.unwatch(self.pane.session.pid());
-        self.pane.session.terminate();
+        let size = self.pane.size();
+        let (master, pid, flushed) = self.pane.detach(DETACH_FLUSH).await;
+        if !flushed {
+            let _ = self.events.send(TerminalEvent::Error(
+                "the PTY did not take all input before the detach; the rest was dropped".into(),
+            ));
+        }
+        let detached = Detached {
+            master,
+            state: DetachedState {
+                pid,
+                size,
+                exited,
+                snapshot,
+            },
+        };
+        if let Err(Ok(detached)) = reply.send(Ok(detached)) {
+            // The caller is gone: end the shell as a shutdown would.
+            let exited = detached.state.exited.as_ref().map(ExitStatus::to_pty);
+            drop(Session::adopt(detached.master, detached.state.pid, exited));
+        }
     }
 
     fn request(&mut self, request: Request) -> Result<()> {
@@ -460,7 +756,7 @@ impl Owner {
                     engine.screen_text()
                 });
             }
-            Request::Shutdown => unreachable!("handled by the loop"),
+            Request::Hand(_) | Request::Shutdown => unreachable!("handled by the loop"),
         }
         Ok(())
     }
@@ -603,12 +899,7 @@ impl Owner {
         self.exited = true;
         self.changed = true;
         let status = self.pane.session.try_wait().ok().flatten();
-        let status = ExitStatus {
-            code: status.as_ref().map(|status| status.exit_code()),
-            signal: status
-                .as_ref()
-                .and_then(|status| status.signal().map(str::to_owned)),
-        };
+        let status = ExitStatus::new(status.as_ref());
         let _ = self.watch.unwatch(self.pane.session.pid());
         // Orphaned jobs end with the shell, as when tpane closes a tab.
         self.pane.session.terminate();

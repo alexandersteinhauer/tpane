@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio::{
     io::unix::AsyncFd,
-    sync::{Notify, Semaphore, mpsc},
+    sync::{Notify, Semaphore, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -93,13 +93,54 @@ pub struct Connection {
 /// Abort is cooperative: descriptors close when Tokio next drops the aborted
 /// futures. Neither the retained Writer nor queued output events own the FD.
 pub struct Tasks {
-    reader: JoinHandle<()>,
+    reader: Option<JoinHandle<()>>,
     writer: JoinHandle<()>,
+    /// Asks the reader to stop; see [`Tasks::stop_reading`].
+    stop: watch::Sender<bool>,
+}
+
+impl Tasks {
+    /// Asks the reader to stop where it holds no unpublished output and
+    /// returns it, to await. When it has ended, every byte it read is on the
+    /// bus, in order, and every other byte is still in the descriptor. The
+    /// bus consumer must keep receiving until then: the reader may be
+    /// waiting to publish. `None` if the reader is already stopped.
+    pub fn stop_reading(&mut self) -> Option<JoinHandle<()>> {
+        self.stop.send_replace(true);
+        self.reader.take()
+    }
+
+    /// Starts reading again after [`Tasks::stop_reading`], from a new
+    /// duplicate of `fd`.
+    pub fn resume_reading(&mut self, fd: RawFd, id: Id, pty: mpsc::Sender<PtyEvent>) -> Result<()> {
+        if self.reader.is_some() {
+            return Ok(());
+        }
+        let master = duplicate_master(fd)?;
+        self.stop.send_replace(false);
+        self.reader = Some(spawn_reader(master, id, pty, self.stop.subscribe()));
+        Ok(())
+    }
+
+    /// Waits until the writer has written all queued input, after its
+    /// [`Writer`] was dropped, for at most `limit`; then stops it. Returns
+    /// whether everything was written. Either way the writer has ended and
+    /// writes nothing more when this returns.
+    pub async fn finish_writing(&mut self, limit: std::time::Duration) -> bool {
+        if tokio::time::timeout(limit, &mut self.writer).await.is_ok() {
+            return true;
+        }
+        self.writer.abort();
+        let _ = (&mut self.writer).await;
+        false
+    }
 }
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        self.reader.abort();
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
         self.writer.abort();
     }
 }
@@ -128,23 +169,33 @@ pub fn connect(fd: RawFd, id: Id, bus: Bus) -> Result<Connection> {
     tokio::runtime::Handle::try_current().context("PTY driver requires a Tokio runtime")?;
     let master = duplicate_master(fd)?;
     let input = Arc::new(InputQueue::default());
-    let reader_master = Arc::clone(&master);
-    let reader = tokio::spawn(async move {
-        // Receiver shutdown also cancels an idle read or a wait for pane credit.
-        tokio::select! {
-            _ = bus.pty.closed() => {},
-            _ = read_loop(reader_master, id, &bus.pty) => {},
-        }
-    });
+    let (stop, stopped) = watch::channel(false);
+    let reader = spawn_reader(Arc::clone(&master), id, bus.pty, stopped);
     // Construct outside the future: abort-before-first-poll must close the queue.
     let guard = WorkerGuard(Arc::clone(&input));
     let writer_task = tokio::spawn(write_loop(master, id, bus.control, guard));
     Ok(Connection {
         writer: Writer { input },
         tasks: Tasks {
-            reader,
+            reader: Some(reader),
             writer: writer_task,
+            stop,
         },
+    })
+}
+
+fn spawn_reader(
+    master: Master,
+    id: Id,
+    pty: mpsc::Sender<PtyEvent>,
+    stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Receiver shutdown also cancels an idle read or a wait for pane credit.
+        tokio::select! {
+            _ = pty.closed() => {},
+            _ = read_loop(master, id, &pty, stop) => {},
+        }
     })
 }
 
@@ -185,13 +236,25 @@ enum Terminal {
     Error(io::Error),
 }
 
-async fn read_loop(master: Master, id: Id, tx: &mpsc::Sender<PtyEvent>) {
+/// Stops, when asked through `stop`, only where it holds no bytes it has not
+/// published: waiting for credit, or for readiness before an event's first
+/// read. A sender that is gone also stops it.
+async fn read_loop(
+    master: Master,
+    id: Id,
+    tx: &mpsc::Sender<PtyEvent>,
+    mut stop: watch::Receiver<bool>,
+) {
     let credits = Arc::new(Semaphore::new(OUTPUT_CREDITS));
     let pool = Arc::new(Mutex::new(Vec::new()));
     loop {
         // Credit includes events waiting for the shared bus and events retained
         // by main after recv. Never reserve shared bus slots for idle panes.
-        let credit = Arc::clone(&credits).acquire_owned().await.unwrap();
+        let credit = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => return,
+            credit = Arc::clone(&credits).acquire_owned() => credit.unwrap(),
+        };
         let mut bytes = EventBuffer::take(&pool);
         // Never exceed the engine's per-feed budget even if the allocator
         // rounds capacity up.
@@ -208,7 +271,16 @@ async fn read_loop(master: Master, id: Id, tx: &mpsc::Sender<PtyEvent>) {
         // budget. Readiness is not cleared on success, so intermediate reads do
         // not re-enter the reactor.
         for _ in 0..MAX_READS_PER_EVENT {
-            let attempt = match master.readable().await {
+            let ready = if len == 0 {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stop| *stop) => return,
+                    ready = master.readable() => ready,
+                }
+            } else {
+                master.readable().await
+            };
+            let attempt = match ready {
                 Ok(mut ready) => ready.try_io(|fd| {
                     // SAFETY: writes stay within the uninitialized spare capacity;
                     // len only counts bytes the kernel reports as written.
@@ -797,8 +869,73 @@ mod tests {
             drop(events);
             assert_eq!(receive_bytes(&peer, expected.len()).await, expected);
             assert_eq!(peer_read(&peer, &mut [0; 1]).await.unwrap(), 0);
-            assert!(tasks.reader.is_finished());
+            assert!(tasks.reader.as_ref().unwrap().is_finished());
             assert!(tasks.writer.is_finished());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Stopping and resuming the reader under a flood neither loses nor
+    /// repeats a byte: what it read is on the bus, the rest in the socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_reader_keeps_every_byte_once() {
+        timeout(TEST_TIMEOUT, async {
+            let (master, peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            // SAFETY: an OwnedFd stays open and unchanged while the AsyncFd owns it.
+            let peer = unsafe { AsyncFd::register(OwnedFd::from(peer)) }.unwrap();
+            let (bus, mut events, _controls) = bus::channel();
+            let pty = bus.pty.clone();
+            let mut connection = connect(master.as_raw_fd(), 5, bus).unwrap();
+            let expected = payload(4 * 1024 * 1024);
+            let sent = expected.clone();
+            let writer = tokio::spawn(async move {
+                write_all(&peer, &sent).await.unwrap();
+            });
+            let mut received = Vec::new();
+            let take = |event: PtyEvent, received: &mut Vec<u8>| match event {
+                PtyEvent::Output { bytes, .. } => received.extend_from_slice(&bytes),
+                _ => panic!("unexpected PTY event"),
+            };
+            for round in 0..2 {
+                while received.len() < (round + 1) * 256 * 1024 {
+                    take(events.recv().await.unwrap(), &mut received);
+                }
+                let mut reader = connection.tasks.stop_reading().unwrap();
+                loop {
+                    tokio::select! {
+                        biased;
+                        event = events.recv() => take(event.unwrap(), &mut received),
+                        _ = &mut reader => break,
+                    }
+                }
+                while let Ok(event) = events.try_recv() {
+                    take(event, &mut received);
+                }
+                assert!(connection.tasks.stop_reading().is_none());
+                if round == 0 {
+                    connection
+                        .tasks
+                        .resume_reading(master.as_raw_fd(), 5, pty.clone())
+                        .unwrap();
+                }
+            }
+            // The rest is read directly, as an adopter would.
+            let mut buffer = vec![0; 64 * 1024];
+            while received.len() < expected.len() {
+                let count = unsafe {
+                    libc::read(master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len())
+                };
+                if count > 0 {
+                    received.extend_from_slice(&buffer[..count as usize]);
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+            writer.await.unwrap();
+            assert!(received == expected, "bytes were lost or repeated");
+            assert!(events.try_recv().is_err());
         })
         .await
         .unwrap();

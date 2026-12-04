@@ -38,7 +38,10 @@ pub use event::{
     InputEvent, Key, KeyAction, KeyEvent, Modifiers, MouseAction, MouseButton, MouseEvent, Size,
 };
 pub use frame::{Frame, ScreenModel};
-pub use headless::{ExitStatus, Terminal, TerminalEvent, TerminalOptions, Viewer};
+pub use headless::{
+    AdoptOptions, Detached, DetachedState, ExitStatus, Terminal, TerminalEvent, TerminalOptions,
+    Viewer,
+};
 pub use pty::Command;
 
 /// Identifies a pane on the bus.
