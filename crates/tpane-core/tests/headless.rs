@@ -725,3 +725,57 @@ async fn an_exit_reported_before_the_detach_is_reported_again() {
     terminal.input(ctrl('c')).unwrap();
     terminal.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_the_pty_did_not_take_is_written_after_the_adoption_once() {
+    let (terminal, _events) = start(Size::new(40, 8)).await;
+    let file = std::env::temp_dir().join(format!("tpane-paste-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    // No echo: the paste is not redrawn. The shell reads nothing while
+    // `sleep` runs, so the PTY's input queue fills and the rest waits.
+    type_text(
+        &terminal,
+        &format!(
+            "stty -echo; echo sleeping; sleep 2; cat > {}; stty echo; echo pasted\r",
+            file.display()
+        ),
+    );
+    screen_until(&terminal, |text| has_line(text, "sleeping")).await;
+    let paste: String = (0..4096)
+        .map(|n| format!("{n:06} {}\n", "x".repeat(57)))
+        .collect();
+    terminal
+        .input(InputEvent::Paste {
+            text: paste.clone(),
+        })
+        .unwrap();
+    let detached = terminal.detach().await.unwrap();
+    let pending = detached.state.pending_input.len();
+    assert!(pending > 0 && pending < paste.len(), "{pending} pending");
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&detached.state).unwrap();
+        let state: tpane_core::DetachedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(state, detached.state);
+    }
+
+    let (terminal, _events) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    // New input follows the pending input: this ends `cat`.
+    terminal.input(ctrl('d')).unwrap();
+    timeout(WAIT * 2, async {
+        while !has_line(&terminal.screen_text().await.unwrap(), "pasted") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let received = std::fs::read_to_string(&file).unwrap();
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        received == paste,
+        "{} of {} bytes",
+        received.len(),
+        paste.len()
+    );
+    terminal.shutdown().await;
+}

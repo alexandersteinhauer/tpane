@@ -81,13 +81,15 @@ impl Pane {
     /// `exit_code` is the shell's when the session was adopted after it was
     /// reaped; such a pane only shows what is left in the PTY. Otherwise the
     /// shell is watched, and an exit that happened before is reported on the
-    /// bus like a new one.
+    /// bus like a new one. `pending_input` (see [`Pane::detach`]) is queued
+    /// for the PTY before anything else, unless the shell was reaped.
     #[allow(clippy::too_many_arguments)]
     pub fn adopt(
         mut session: Session,
         id: Id,
         size: Size,
         snapshot: &[u8],
+        pending_input: &[u8],
         scrollback_bytes: usize,
         exit_code: Option<u8>,
         bus: Bus,
@@ -103,8 +105,9 @@ impl Pane {
         let renderer = Renderer::new()?;
         let mut input = Input::new()?;
         input.set_cell_size(size.cell_width, size.cell_height);
-        let connection = transport::connect(session.raw_fd()?, id, bus.clone())?;
+        let mut connection = transport::connect(session.raw_fd()?, id, bus.clone())?;
         if exit_code.is_none() {
+            connection.writer.write(pending_input)?;
             watch.watch(session.pid(), id)?;
             // An exit before the watch began may not be reported by it.
             if session.try_wait()?.is_some() {
@@ -152,9 +155,9 @@ impl Pane {
     }
 
     /// Ends the pane without ending its session; see [`Session::detach`].
-    /// Input queued for the PTY is written first, for at most `flush`; what
-    /// it does not take by then is dropped. Returns whether all was written.
-    pub async fn detach(self, flush: Duration) -> (OwnedFd, libc::pid_t, bool) {
+    /// Queued input is written as far as the PTY takes it without blocking;
+    /// the rest is returned, in order, for [`Pane::adopt`].
+    pub async fn detach(self) -> (OwnedFd, libc::pid_t, Vec<u8>) {
         let Self {
             writer,
             mut tasks,
@@ -162,10 +165,10 @@ impl Pane {
             ..
         } = self;
         drop(writer);
-        let flushed = tasks.finish_writing(flush).await;
+        let pending_input = tasks.stop_writing().await;
         drop(tasks);
         let (master, pid) = session.detach();
-        (master, pid, flushed)
+        (master, pid, pending_input)
     }
 
     pub fn output(&mut self, bytes: &[u8]) -> Result<()> {

@@ -43,7 +43,8 @@
 //! after `execve`, in its new image (the shell stays its child; clear
 //! `FD_CLOEXEC` on the master first). Output is neither lost nor repeated:
 //! what the terminal had read is in the snapshot, the rest is still in the
-//! PTY for the adopter.
+//! PTY for the adopter. Neither is input: what the PTY had not taken is
+//! handed over too, and the adopter writes it first.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -82,8 +83,6 @@ pub const MAX_QUEUED_FRAMES: usize = 16;
 pub const SYNC_HOLD: Duration = Duration::from_millis(500);
 
 const PANE: crate::Id = 1;
-/// How long [`Terminal::detach`] waits for the PTY to take queued input.
-const DETACH_FLUSH: Duration = Duration::from_millis(500);
 
 pub struct TerminalOptions {
     pub command: Command,
@@ -171,6 +170,11 @@ pub struct DetachedState {
     /// [`crate::engine::Engine::snapshot`] for what they restore. They hold
     /// everything read from the PTY, nothing that was not.
     pub snapshot: Vec<u8>,
+    /// Input sent to the terminal that the PTY had not taken (it would have
+    /// blocked), in order; at most 8 MiB. [`Terminal::adopt`] writes it
+    /// before any new input, unless `exited`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pending_input: Vec<u8>,
 }
 
 pub struct AdoptOptions {
@@ -256,8 +260,11 @@ impl Terminal {
     /// a full frame, and the shell's exit is detected, reaped and reported,
     /// also an exit before the adoption. A shell reaped before the detach
     /// is reported as [`TerminalEvent::Exited`] at once; what is left in the
-    /// PTY is still shown. If the adoption fails, the shell and its jobs
-    /// are terminated: nothing else could own them.
+    /// PTY is still shown. The detached terminal's `pending_input` is
+    /// written to the PTY before any new input, in order; it is dropped if
+    /// the shell had been reaped, like input after an exit. If the adoption
+    /// fails, the shell and its jobs are terminated: nothing else could own
+    /// them.
     pub async fn adopt(
         options: AdoptOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<TerminalEvent>)> {
@@ -388,8 +395,9 @@ impl Terminal {
     /// Ends the owner thread without ending the shell, and hands out the
     /// shell, its PTY and a snapshot of the screen for [`Terminal::adopt`].
     /// Nothing is killed, signalled or closed, and no EOF is written. Input
-    /// sent before is written to the PTY first, if it takes it within half a
-    /// second (else the rest is dropped, reported as an error event). Output
+    /// sent before is written to the PTY as far as it takes it without
+    /// blocking; the rest is handed out as `pending_input`, so no input is
+    /// lost or written twice. Output
     /// read from the PTY is in the snapshot; output not read yet stays in
     /// the PTY. Afterwards every handle's calls fail and viewers end, as
     /// after [`Terminal::shutdown`].
@@ -533,6 +541,7 @@ impl Owner {
             PANE,
             state.size,
             &state.snapshot,
+            &state.pending_input,
             scrollback_bytes,
             exit_code,
             bus,
@@ -696,12 +705,7 @@ impl Owner {
         };
         let _ = self.watch.unwatch(self.pane.session.pid());
         let size = self.pane.size();
-        let (master, pid, flushed) = self.pane.detach(DETACH_FLUSH).await;
-        if !flushed {
-            let _ = self.events.send(TerminalEvent::Error(
-                "the PTY did not take all input before the detach; the rest was dropped".into(),
-            ));
-        }
+        let (master, pid, pending_input) = self.pane.detach().await;
         let detached = Detached {
             master,
             state: DetachedState {
@@ -709,6 +713,7 @@ impl Owner {
                 size,
                 exited,
                 snapshot,
+                pending_input,
             },
         };
         if let Err(Ok(detached)) = reply.send(Ok(detached)) {

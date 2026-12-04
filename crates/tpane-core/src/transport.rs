@@ -94,9 +94,12 @@ pub struct Connection {
 /// futures. Neither the retained Writer nor queued output events own the FD.
 pub struct Tasks {
     reader: Option<JoinHandle<()>>,
-    writer: JoinHandle<()>,
+    /// Returns the input it did not write when stopped.
+    writer: JoinHandle<Vec<u8>>,
     /// Asks the reader to stop; see [`Tasks::stop_reading`].
     stop: watch::Sender<bool>,
+    /// Asks the writer to stop; see [`Tasks::stop_writing`].
+    stop_writer: watch::Sender<bool>,
 }
 
 impl Tasks {
@@ -122,17 +125,15 @@ impl Tasks {
         Ok(())
     }
 
-    /// Waits until the writer has written all queued input, after its
-    /// [`Writer`] was dropped, for at most `limit`; then stops it. Returns
-    /// whether everything was written. Either way the writer has ended and
-    /// writes nothing more when this returns.
-    pub async fn finish_writing(&mut self, limit: std::time::Duration) -> bool {
-        if tokio::time::timeout(limit, &mut self.writer).await.is_ok() {
-            return true;
-        }
-        self.writer.abort();
-        let _ = (&mut self.writer).await;
-        false
+    /// Stops the writer once the descriptor takes no more input without
+    /// blocking, and returns the queued input it did not write, in order:
+    /// every byte submitted is either written once or returned. Empty if the
+    /// writer had stopped on a write error (reported on the bus) or after
+    /// its [`Writer`] was dropped and everything was written. The writer
+    /// has ended when this returns; call it once.
+    pub async fn stop_writing(&mut self) -> Vec<u8> {
+        self.stop_writer.send_replace(true);
+        (&mut self.writer).await.unwrap_or_default()
     }
 }
 
@@ -173,13 +174,15 @@ pub fn connect(fd: RawFd, id: Id, bus: Bus) -> Result<Connection> {
     let reader = spawn_reader(Arc::clone(&master), id, bus.pty, stopped);
     // Construct outside the future: abort-before-first-poll must close the queue.
     let guard = WorkerGuard(Arc::clone(&input));
-    let writer_task = tokio::spawn(write_loop(master, id, bus.control, guard));
+    let (stop_writer, writer_stopped) = watch::channel(false);
+    let writer_task = tokio::spawn(write_loop(master, id, bus.control, guard, writer_stopped));
     Ok(Connection {
         writer: Writer { input },
         tasks: Tasks {
             reader: Some(reader),
             writer: writer_task,
             stop,
+            stop_writer,
         },
     })
 }
@@ -456,11 +459,28 @@ impl Drop for InFlight {
     }
 }
 
+#[cfg(test)]
 async fn write_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) -> io::Result<()> {
+    let (_never, mut stop) = watch::channel(false);
+    write_until_stopped(master, bytes, &mut stop).await?;
+    Ok(())
+}
+
+/// Writes `bytes`; once `stop` holds, only as long as the descriptor takes
+/// them without blocking. Returns how many were written.
+async fn write_until_stopped(
+    master: &AsyncFd<OwnedFd>,
+    bytes: &[u8],
+    stop: &mut watch::Receiver<bool>,
+) -> io::Result<usize> {
     let mut offset = 0;
     while offset < bytes.len() {
         let attempt = {
-            let mut ready = master.writable().await?;
+            let mut ready = tokio::select! {
+                biased;
+                ready = master.writable() => ready?,
+                Ok(_) = stop.wait_for(|stop| *stop) => return Ok(offset),
+            };
             ready.try_io(|fd| {
                 write_fd(
                     fd.get_ref().as_raw_fd(),
@@ -478,15 +498,30 @@ async fn write_all(master: &AsyncFd<OwnedFd>, bytes: &[u8]) -> io::Result<()> {
         // Includes successful writes, EINTR and spurious readiness.
         tokio::task::yield_now().await;
     }
-    Ok(())
+    Ok(offset)
 }
 
+/// Writes queued input until its producer is gone and the queue is empty,
+/// a write fails, or `stop` holds and the descriptor would block; then
+/// returns the input not written, in order.
 async fn write_loop(
     master: Master,
     id: Id,
     control: mpsc::UnboundedSender<Control>,
     guard: WorkerGuard,
-) {
+    mut stop: watch::Receiver<bool>,
+) -> Vec<u8> {
+    // The unwritten rest of `head`, then everything still queued.
+    let unwritten = |head: &[u8]| {
+        let mut state = guard.0.state.lock().unwrap();
+        let mut rest = head.to_vec();
+        for bytes in state.pending.drain(..) {
+            rest.extend_from_slice(&bytes);
+        }
+        state.outstanding -= rest.len() - head.len();
+        state.stopped = true;
+        rest
+    };
     loop {
         // Notify stores a permit even if submission races this empty check.
         // There is exactly one consumer, and no lock crosses an await.
@@ -497,15 +532,23 @@ async fn write_loop(
                     bytes,
                     input: Arc::clone(&guard.0),
                 }),
-                None if state.producer_closed => return,
+                None if state.producer_closed => return Vec::new(),
                 None => None,
             }
         };
         let Some(input) = next else {
-            guard.0.ready.notified().await;
+            tokio::select! {
+                _ = guard.0.ready.notified() => {}
+                Ok(_) = stop.wait_for(|stop| *stop) => return unwritten(&[]),
+            }
             continue;
         };
-        let result = write_all(&master, &input.bytes).await;
+        let result = write_until_stopped(&master, &input.bytes, &mut stop).await;
+        if let Ok(written) = result
+            && written < input.bytes.len()
+        {
+            return unwritten(&input.bytes[written..]);
+        }
         drop(input);
         if let Err(error) = result {
             // Persist a copy for synchronous status checks, publish exactly once.
@@ -514,7 +557,7 @@ async fn write_loop(
                 None => io::Error::new(error.kind(), error.to_string()),
             });
             let _ = control.send(Control::WriteError { id, error });
-            return;
+            return Vec::new();
         }
     }
 }
@@ -936,6 +979,34 @@ mod tests {
             writer.await.unwrap();
             assert!(received == expected, "bytes were lost or repeated");
             assert!(events.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Stopping the writer while the peer reads nothing returns exactly the
+    /// input the descriptor did not take.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_writer_returns_what_it_did_not_write() {
+        timeout(TEST_TIMEOUT, async {
+            let (bus, _events, mut controls) = bus::channel();
+            let (mut connection, peer) = pair(9, bus);
+            let expected = payload(3 * CHUNK + 123);
+            connection.writer.write(&expected[..CHUNK]).unwrap();
+            connection.writer.write(&expected[CHUNK..]).unwrap();
+            // Let the writer fill the socket and block.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(connection.writer);
+            let rest = connection.tasks.stop_writing().await;
+            assert!(!rest.is_empty() && rest.len() < expected.len());
+            let written = expected.len() - rest.len();
+            let mut received = receive_bytes(&peer, written).await;
+            // Nothing more arrives: the writer has ended.
+            drop(connection.tasks);
+            assert_eq!(peer_read(&peer, &mut [0; 1]).await.unwrap(), 0);
+            received.extend_from_slice(&rest);
+            assert!(received == expected, "bytes were lost or repeated");
+            assert!(controls.try_recv().is_err());
         })
         .await
         .unwrap();
