@@ -177,7 +177,7 @@ pub fn connect(fd: RawFd, id: Id, bus: Bus) -> Result<Connection> {
     let (stop_writer, writer_stopped) = watch::channel(false);
     let writer_task = tokio::spawn(write_loop(master, id, bus.control, guard, writer_stopped));
     Ok(Connection {
-        writer: Writer { input },
+        writer: Writer { input, credit: 0 },
         tasks: Tasks {
             reader: Some(reader),
             writer: writer_task,
@@ -358,7 +358,7 @@ async fn read_loop(
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InputState {
     pending: VecDeque<Vec<u8>>,
     // Counts complete chunks until written, including the task's in-flight chunk.
@@ -368,7 +368,7 @@ struct InputState {
     error: Option<io::Error>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct InputQueue {
     state: Mutex<InputState>,
     ready: Notify,
@@ -388,23 +388,102 @@ impl InputState {
     }
 }
 
-/// Synchronous bounded submission; the task progresses without flush scans.
-pub struct Writer {
+/// The input queue had no room for a write or reservation: its limit
+/// counts queued and in-flight input and reservations. Nothing was queued.
+#[derive(Debug)]
+pub struct QueueFull;
+
+impl std::fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("terminal input exceeds the 8 MiB queue limit")
+    }
+}
+
+impl std::error::Error for QueueFull {}
+
+/// Reserves room in a [`Writer`]'s queue from any thread, for input the
+/// writer's owner will encode and write later; see [`Writer::credit`].
+#[derive(Clone)]
+pub struct Reserver {
     input: Arc<InputQueue>,
 }
 
+impl Reserver {
+    /// Room for `bytes`, or [`QueueFull`].
+    pub fn reserve(&self, bytes: usize) -> Result<Reservation> {
+        let mut state = self.input.state.lock().unwrap();
+        if bytes > MAX_PENDING_INPUT - state.outstanding {
+            return Err(QueueFull.into());
+        }
+        state.outstanding += bytes;
+        Ok(Reservation {
+            input: Arc::clone(&self.input),
+            bytes,
+        })
+    }
+}
+
+/// Room held in a queue until dropped or given to [`Writer::credit`].
+#[derive(Debug)]
+pub struct Reservation {
+    input: Arc<InputQueue>,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.input.state.lock().unwrap().outstanding -= self.bytes;
+    }
+}
+
+/// Synchronous bounded submission; the task progresses without flush scans.
+pub struct Writer {
+    input: Arc<InputQueue>,
+    /// Reserved room the next writes use first; see [`Writer::credit`].
+    credit: usize,
+}
+
 impl Writer {
+    /// Reserves room in this queue from other threads.
+    pub fn reserver(&self) -> Reserver {
+        Reserver {
+            input: Arc::clone(&self.input),
+        }
+    }
+
+    /// Lets the following writes use the room `reservation` holds (a
+    /// reservation of another queue is just dropped), until
+    /// [`Writer::release_credit`].
+    pub fn credit(&mut self, reservation: Reservation) {
+        let mut reservation = reservation;
+        if Arc::ptr_eq(&reservation.input, &self.input) {
+            // The room stays counted; it is the writer's now.
+            self.credit += std::mem::take(&mut reservation.bytes);
+        }
+    }
+
+    /// Gives back the unused room of [`Writer::credit`].
+    pub fn release_credit(&mut self) {
+        if self.credit > 0 {
+            self.input.state.lock().unwrap().outstanding -= self.credit;
+            self.credit = 0;
+        }
+    }
+
+    /// Queues `bytes`, or fails without queueing any: with [`QueueFull`]
+    /// when there is no room, or when the writer stopped.
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let mut state = self.input.state.lock().unwrap();
         state.check()?;
-        ensure!(
-            bytes.len() <= MAX_PENDING_INPUT - state.outstanding,
-            "terminal input exceeds the 8 MiB queue limit"
-        );
+        let credit = self.credit.min(bytes.len());
+        if bytes.len() - credit > MAX_PENDING_INPUT - state.outstanding {
+            return Err(QueueFull.into());
+        }
         if bytes.is_empty() {
             return Ok(());
         }
-        state.outstanding += bytes.len();
+        self.credit -= credit;
+        state.outstanding += bytes.len() - credit;
         let mut remaining = bytes;
         while !remaining.is_empty() {
             if state.pending.back().is_none_or(|last| last.len() == CHUNK) {
@@ -432,6 +511,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
+        self.release_credit();
         self.input.state.lock().unwrap().producer_closed = true;
         self.input.ready.notify_one();
     }
@@ -979,6 +1059,41 @@ mod tests {
             writer.await.unwrap();
             assert!(received == expected, "bytes were lost or repeated");
             assert!(events.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Reservations count against the queue limit until dropped or
+    /// credited; credited room is used first and its rest given back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reservations_hold_room_until_used_or_dropped() {
+        timeout(TEST_TIMEOUT, async {
+            let (bus, _events, _controls) = bus::channel();
+            let (mut connection, _peer) = pair(4, bus);
+            let reserver = connection.writer.reserver();
+            let outstanding = |writer: &Writer| writer.input.state.lock().unwrap().outstanding;
+            let all = reserver.reserve(MAX_PENDING_INPUT).unwrap();
+            let full = |result: Result<()>| result.unwrap_err().is::<QueueFull>();
+            assert!(reserver.reserve(1).unwrap_err().is::<QueueFull>());
+            assert!(full(connection.writer.write(b"x")));
+            drop(all);
+            assert_eq!(outstanding(&connection.writer), 0);
+            let some = reserver.reserve(MAX_PENDING_INPUT - 10).unwrap();
+            assert!(reserver.reserve(11).is_err());
+            connection.writer.credit(some);
+            // Credit covers this write; the rest of the queue is still free.
+            connection.writer.write(&[b'a'; 100]).unwrap();
+            let ten = reserver.reserve(10).unwrap();
+            connection.writer.release_credit();
+            drop(ten);
+            assert!(outstanding(&connection.writer) <= 100);
+            // A reservation of another queue does not credit this one.
+            let (bus, _events, _controls) = bus::channel();
+            let (other, _peer) = pair(5, bus);
+            let foreign = other.writer.reserver().reserve(MAX_PENDING_INPUT).unwrap();
+            connection.writer.credit(foreign);
+            assert_eq!(other.writer.input.state.lock().unwrap().outstanding, 0);
         })
         .await
         .unwrap();

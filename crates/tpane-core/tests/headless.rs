@@ -779,3 +779,72 @@ async fn input_the_pty_did_not_take_is_written_after_the_adoption_once() {
     );
     terminal.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn is_shut_down_follows_the_owner_thread() {
+    let (terminal, mut events) = start(Size::new(30, 6)).await;
+    assert!(!terminal.is_shut_down());
+    let detached = terminal.detach().await.unwrap();
+    assert!(terminal.is_shut_down());
+    let (terminal, _) = Terminal::adopt(AdoptOptions::new(detached)).await.unwrap();
+    assert!(!terminal.is_shut_down());
+    type_text(&terminal, "exit 2\r");
+    timeout(WAIT, terminal.wait()).await.unwrap().unwrap();
+    // An exited shell leaves the terminal readable, not shut down.
+    assert!(!terminal.is_shut_down());
+    let clone = terminal.clone();
+    terminal.shutdown().await;
+    assert!(clone.is_shut_down());
+    // The first terminal's events ended with its owner.
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, TerminalEvent::Error(_)), "{event:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_input_queue_refuses_input_and_drops_replies_but_runs_on() {
+    let (terminal, mut events) = start(Size::new(40, 8)).await;
+    // The shell reads nothing for a while; meanwhile a background job
+    // queries the terminal once the queue is full.
+    type_text(
+        &terminal,
+        "stty -echo; echo sleeping; (sleep 3; printf '\\e[c%.0s' {1..20}; echo query) & sleep 30\r",
+    );
+    screen_until(&terminal, |text| has_line(text, "sleeping")).await;
+    let line = format!("{}\n", "y".repeat(63));
+    let paste = |text: String| InputEvent::Paste { text };
+    // Fill the 8 MiB queue: the PTY takes a few KiB, the rest waits. Input
+    // that does not fit is refused at once, whole. A paste reserves room
+    // for bracketed-paste delimiters, given back once it is written, so
+    // fill again until nothing fits once all input was handled.
+    for lines in [16384, 1024, 64, 4, 1] {
+        while terminal.input(paste(line.repeat(lines))).is_ok() {}
+    }
+    loop {
+        terminal.screen_text().await.unwrap(); // All input handled.
+        if terminal.input(paste("y".into())).is_err() {
+            break;
+        }
+        while terminal.input(paste("y".into())).is_ok() {}
+    }
+    assert!(terminal.input(paste(line.clone())).is_err());
+    // The replies to the queries do not fit either: dropped and reported,
+    // and the terminal runs on.
+    screen_until(&terminal, |text| has_line(text, "query")).await;
+    let error = timeout(WAIT, async {
+        loop {
+            if let TerminalEvent::Error(error) = events.recv().await.unwrap() {
+                return error;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error.contains("replies"), "{error}");
+    assert!(!terminal.is_shut_down());
+    assert!(terminal.screen_text().await.is_ok());
+    let mut viewer = terminal.attach().unwrap();
+    assert!(timeout(WAIT, viewer.next()).await.unwrap().unwrap().full);
+    terminal.shutdown().await;
+    assert!(terminal.is_shut_down());
+}

@@ -33,6 +33,7 @@ pub struct Pane {
     tasks: transport::Tasks,
     pub session: Session,
     exit_code: Option<u8>,
+    dropped_replies: usize,
     eof: bool,
     close_at: Option<Instant>,
     retry_at: Option<Instant>,
@@ -68,6 +69,7 @@ impl Pane {
             tasks: connection.tasks,
             session,
             exit_code: None,
+            dropped_replies: 0,
             eof: false,
             close_at: None,
             retry_at: None,
@@ -125,6 +127,7 @@ impl Pane {
             tasks: connection.tasks,
             session,
             exit_code,
+            dropped_replies: 0,
             eof: false,
             close_at: None,
             retry_at: None,
@@ -176,12 +179,45 @@ impl Pane {
         self.replies()
     }
 
+    /// Writes the engine's replies to queries. Replies the input queue has
+    /// no room for are dropped (a program that stops reading its input
+    /// must not end the terminal) and counted; see
+    /// [`Pane::take_dropped_replies`].
     fn replies(&mut self) -> Result<()> {
         let replies = self.engine.take_replies();
         if !self.eof && self.exit_code.is_none() {
-            self.writer.write(&replies)?;
+            match self.writer.write(&replies) {
+                Err(error) if error.is::<transport::QueueFull>() => {
+                    self.dropped_replies += replies.len();
+                }
+                result => result?,
+            }
         }
         Ok(())
+    }
+
+    /// Bytes of replies dropped since the last call, because the input
+    /// queue was full.
+    pub fn take_dropped_replies(&mut self) -> usize {
+        std::mem::take(&mut self.dropped_replies)
+    }
+
+    /// Reserves room in the input queue from other threads; see
+    /// [`Pane::input_reserved`].
+    pub fn input_reserver(&self) -> transport::Reserver {
+        self.writer.reserver()
+    }
+
+    /// [`Pane::input`], writing into the room `reservation` holds first.
+    pub fn input_reserved(
+        &mut self,
+        event: &InputEvent,
+        reservation: transport::Reservation,
+    ) -> Result<Option<String>> {
+        self.writer.credit(reservation);
+        let result = self.input(event);
+        self.writer.release_credit();
+        result
     }
 
     pub fn eof(&mut self) {

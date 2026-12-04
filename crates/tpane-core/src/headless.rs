@@ -74,6 +74,7 @@ use crate::{
     process_watch::ProcessWatch,
     pty::{Command, Session},
     render::FrameMeta,
+    transport,
 };
 
 /// Frames queued for a viewer that is not asking before it is reset to a
@@ -197,7 +198,8 @@ impl AdoptOptions {
 }
 
 enum Request {
-    Input(InputEvent),
+    /// With room reserved in the input queue, unless the shell had exited.
+    Input(InputEvent, Option<transport::Reservation>),
     Attach(u64),
     Detach(u64),
     Next {
@@ -218,6 +220,8 @@ struct Inner {
     exit: watch::Receiver<Option<ExitStatus>>,
     done: watch::Receiver<bool>,
     viewers: AtomicU64,
+    /// Room in the PTY input queue, reserved for each input event.
+    input: transport::Reserver,
 }
 
 impl Drop for Inner {
@@ -313,12 +317,12 @@ impl Terminal {
                             return;
                         }
                     };
-                    let _ = ready.send(Ok(owner.pid()));
+                    let _ = ready.send(Ok((owner.pid(), owner.pane.input_reserver())));
                     owner.run(receiver).await;
                 });
             })
             .context("starting the terminal owner thread")?;
-        let pid = started
+        let (pid, input) = started
             .await
             .map_err(|_| anyhow!("terminal owner thread ended during startup"))??;
         Ok((
@@ -329,6 +333,7 @@ impl Terminal {
                     exit,
                     done,
                     viewers: AtomicU64::new(0),
+                    input,
                 }),
             },
             event_receiver,
@@ -340,10 +345,27 @@ impl Terminal {
         self.inner.pid
     }
 
-    /// Queues an input event. Fails only once the terminal is shut down;
-    /// after the shell exited, input is ignored.
+    /// Queues an input event. Fails once the terminal is shut down, and
+    /// when the PTY's input queue (8 MiB, counting input the shell has not
+    /// read yet) has no room for it, e.g. a paste for a program that does
+    /// not read; then nothing of it is sent, and the terminal runs on.
+    /// After the shell exited, input is ignored.
     pub fn input(&self, event: InputEvent) -> Result<()> {
-        self.request(Request::Input(event))
+        let reservation = if self.inner.exit.borrow().is_some() {
+            None
+        } else {
+            Some(self.inner.input.reserve(input_bound(&event))?)
+        };
+        self.request(Request::Input(event, reservation))
+    }
+
+    /// Whether the owner thread has ended: after [`Terminal::shutdown`],
+    /// [`Terminal::detach`], dropping the last handle, or an error that
+    /// ended it (reported as [`TerminalEvent::Error`]). Then every call
+    /// but this one fails or returns nothing. A terminal whose shell
+    /// exited is not shut down until one of these.
+    pub fn is_shut_down(&self) -> bool {
+        *self.inner.done.borrow()
     }
 
     pub fn resize(&self, size: Size) -> Result<()> {
@@ -429,6 +451,18 @@ impl Terminal {
             .requests
             .send(request)
             .map_err(|_| anyhow!("terminal is shut down"))
+    }
+}
+
+/// At least the bytes `event` encodes to: a paste only replaces bytes, plus
+/// two six-byte bracketed-paste delimiters; a key's encoding takes at most
+/// eight bytes per byte of its text, plus a fixed part; everything else is
+/// a short sequence.
+fn input_bound(event: &InputEvent) -> usize {
+    match event {
+        InputEvent::Paste { text } => text.len() + 12,
+        InputEvent::Key(key) => 64 + 8 * key.text.as_ref().map_or(0, String::len),
+        _ => 64,
     }
 }
 
@@ -725,12 +759,14 @@ impl Owner {
 
     fn request(&mut self, request: Request) -> Result<()> {
         match request {
-            Request::Input(event) => {
-                if self.exited {
+            Request::Input(event, reservation) => {
+                let Some(reservation) = reservation.filter(|_| !self.exited) else {
                     return Ok(());
-                }
+                };
                 self.changed = true;
-                match self.pane.input(&event) {
+                let result = self.pane.input_reserved(&event, reservation);
+                self.report_dropped_replies();
+                match result {
                     Ok(Some(text)) => {
                         let _ = self.events.send(TerminalEvent::Copy(text));
                     }
@@ -831,11 +867,21 @@ impl Owner {
         Ok(())
     }
 
+    fn report_dropped_replies(&mut self) {
+        let dropped = self.pane.take_dropped_replies();
+        if dropped > 0 {
+            let _ = self.events.send(TerminalEvent::Error(format!(
+                "dropped {dropped} bytes of replies to terminal queries: the PTY input queue is full"
+            )));
+        }
+    }
+
     fn data(&mut self, event: PtyEvent) -> Result<()> {
         match event {
             PtyEvent::Output { bytes, .. } => {
                 self.changed = true;
                 self.pane.output(&bytes)?;
+                self.report_dropped_replies();
                 if self.pane.engine_mut().take_bell() {
                     let _ = self.events.send(TerminalEvent::Bell);
                 }
