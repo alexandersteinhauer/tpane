@@ -112,8 +112,11 @@ pub enum TerminalEvent {
     /// The user completed a mouse selection: put the text on the clipboard.
     Copy(String),
     Bell,
-    /// A request failed without ending the terminal (e.g. more than 8 MiB of
-    /// input pending for a stopped child).
+    /// Something failed: a request, or replies to the program's terminal
+    /// queries dropped because it does not read its input (reported once
+    /// until replies go through again). If the terminal could not go on,
+    /// it is shut down ([`Terminal::is_shut_down`]) by the time this is
+    /// sent.
     Error(String),
     /// The shell exited. The screen remains readable.
     Exited(ExitStatus),
@@ -198,8 +201,7 @@ impl AdoptOptions {
 }
 
 enum Request {
-    /// With room reserved in the input queue, unless the shell had exited.
-    Input(InputEvent, Option<transport::Reservation>),
+    Input(InputEvent, Admission),
     Attach(u64),
     Detach(u64),
     Next {
@@ -346,26 +348,35 @@ impl Terminal {
     }
 
     /// Queues an input event. Fails once the terminal is shut down, and
-    /// when the PTY's input queue (8 MiB, counting input the shell has not
-    /// read yet) has no room for it, e.g. a paste for a program that does
-    /// not read; then nothing of it is sent, and the terminal runs on.
+    /// for a key or paste the PTY's input queue (8 MiB, counting input the
+    /// shell has not read yet) has no room for, e.g. a paste for a program
+    /// that does not read: then nothing of it is sent, and the terminal
+    /// runs on. Other events are always taken: resizes, focus and local
+    /// mouse actions apply, and bytes they would send to the program that
+    /// do not fit are dropped and reported as [`TerminalEvent::Error`].
     /// After the shell exited, input is ignored.
     pub fn input(&self, event: InputEvent) -> Result<()> {
-        let reservation = if self.inner.exit.borrow().is_some() {
-            None
+        let admission = if self.inner.exit.borrow().is_some() {
+            Admission::Exited
         } else {
-            Some(self.inner.input.reserve(input_bound(&event))?)
+            let reservation = self.inner.input.reserve(input_bound(&event));
+            match event {
+                InputEvent::Key(_) | InputEvent::Paste { .. } => Admission::Reserved(reservation?),
+                _ => reservation.map_or(Admission::BestEffort, Admission::Reserved),
+            }
         };
-        self.request(Request::Input(event, reservation))
+        self.request(Request::Input(event, admission))
     }
 
-    /// Whether the owner thread has ended: after [`Terminal::shutdown`],
-    /// [`Terminal::detach`], dropping the last handle, or an error that
-    /// ended it (reported as [`TerminalEvent::Error`]). Then every call
-    /// but this one fails or returns nothing. A terminal whose shell
-    /// exited is not shut down until one of these.
+    /// Whether the terminal is shut down: its owner stopped, after
+    /// [`Terminal::shutdown`], [`Terminal::detach`], dropping the last
+    /// handle, or an error that ended it (reported as
+    /// [`TerminalEvent::Error`] after this turns true). Then requests fail
+    /// or return nothing; [`Terminal::pid`] and the exit status, if the
+    /// shell exited before, remain. A terminal whose shell exited is not
+    /// shut down until one of these.
     pub fn is_shut_down(&self) -> bool {
-        *self.inner.done.borrow()
+        self.inner.requests.is_closed() || *self.inner.done.borrow()
     }
 
     pub fn resize(&self, size: Size) -> Result<()> {
@@ -454,6 +465,17 @@ impl Terminal {
     }
 }
 
+/// How an input event was let in.
+enum Admission {
+    /// With this room in the input queue.
+    Reserved(transport::Reservation),
+    /// Without room: what it would write to the PTY is dropped if it does
+    /// not fit.
+    BestEffort,
+    /// The shell had exited: ignored.
+    Exited,
+}
+
 /// At least the bytes `event` encodes to: a paste only replaces bytes, plus
 /// two six-byte bracketed-paste delimiters; a key's encoding takes at most
 /// eight bytes per byte of its text, plus a fixed part; everything else is
@@ -518,6 +540,8 @@ struct Owner {
     watch: ProcessWatch,
     data: mpsc::Receiver<PtyEvent>,
     data_open: bool,
+    /// Whether dropped best-effort input was reported.
+    input_dropped: bool,
     control: mpsc::UnboundedReceiver<Control>,
     events: mpsc::UnboundedSender<TerminalEvent>,
     exit: watch::Sender<Option<ExitStatus>>,
@@ -603,6 +627,7 @@ impl Owner {
             watch,
             data,
             data_open: true,
+            input_dropped: false,
             control,
             events,
             exit,
@@ -620,6 +645,8 @@ impl Owner {
     }
 
     async fn run(mut self, mut requests: mpsc::UnboundedReceiver<Request>) {
+        // `requests.close()`: from then on handles refuse requests and
+        // report being shut down; done before anything is reported.
         loop {
             match self.serve(&mut requests).await {
                 Ok(None) => break,
@@ -629,18 +656,23 @@ impl Owner {
                         continue;
                     }
                     match self.prepare_detach().await {
-                        Ok(snapshot) => return self.detach(snapshot, reply).await,
+                        Ok(snapshot) => {
+                            requests.close();
+                            return self.detach(snapshot, reply).await;
+                        }
                         Err(error) => {
                             let _ = reply.send(Err(error));
                         }
                     }
                 }
                 Err(error) => {
+                    requests.close();
                     let _ = self.events.send(TerminalEvent::Error(format!("{error:#}")));
                     break;
                 }
             }
         }
+        requests.close();
         let _ = self.watch.unwatch(self.pane.session.pid());
         self.pane.session.terminate();
     }
@@ -759,12 +791,29 @@ impl Owner {
 
     fn request(&mut self, request: Request) -> Result<()> {
         match request {
-            Request::Input(event, reservation) => {
-                let Some(reservation) = reservation.filter(|_| !self.exited) else {
+            Request::Input(event, admission) => {
+                if self.exited {
                     return Ok(());
-                };
+                }
                 self.changed = true;
-                let result = self.pane.input_reserved(&event, reservation);
+                let result = match admission {
+                    Admission::Reserved(reservation) => {
+                        self.input_dropped = false;
+                        self.pane.input_reserved(&event, reservation)
+                    }
+                    Admission::BestEffort => match self.pane.input(&event) {
+                        // Reported once until input fits again.
+                        Err(error) if error.is::<transport::QueueFull>() => {
+                            if std::mem::replace(&mut self.input_dropped, true) {
+                                Ok(None)
+                            } else {
+                                Err(error.context("dropping mouse and focus reports"))
+                            }
+                        }
+                        result => result,
+                    },
+                    Admission::Exited => return Ok(()),
+                };
                 self.report_dropped_replies();
                 match result {
                     Ok(Some(text)) => {
@@ -871,7 +920,7 @@ impl Owner {
         let dropped = self.pane.take_dropped_replies();
         if dropped > 0 {
             let _ = self.events.send(TerminalEvent::Error(format!(
-                "dropped {dropped} bytes of replies to terminal queries: the PTY input queue is full"
+                "dropping replies to terminal queries ({dropped} bytes so far): the PTY input queue is full"
             )));
         }
     }

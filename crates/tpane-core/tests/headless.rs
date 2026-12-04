@@ -801,22 +801,21 @@ async fn is_shut_down_follows_the_owner_thread() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_input_queue_refuses_input_and_drops_replies_but_runs_on() {
-    let (terminal, mut events) = start(Size::new(40, 8)).await;
-    // The shell reads nothing for a while; meanwhile a background job
-    // queries the terminal once the queue is full.
-    type_text(
-        &terminal,
-        "stty -echo; echo sleeping; (sleep 3; printf '\\e[c%.0s' {1..20}; echo query) & sleep 30\r",
-    );
-    screen_until(&terminal, |text| has_line(text, "sleeping")).await;
+/// A file that does not exist yet, for a shell to wait on.
+fn trigger(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("tpane-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// Fills the terminal's 8 MiB input queue while the shell reads nothing:
+/// the PTY takes a few KiB, the rest waits. A paste that does not fit is
+/// refused at once, whole. A paste reserves room for bracketed-paste
+/// delimiters, given back once it is written, so this fills again until
+/// nothing fits once all input was handled.
+async fn fill_input_queue(terminal: &Terminal) {
     let line = format!("{}\n", "y".repeat(63));
     let paste = |text: String| InputEvent::Paste { text };
-    // Fill the 8 MiB queue: the PTY takes a few KiB, the rest waits. Input
-    // that does not fit is refused at once, whole. A paste reserves room
-    // for bracketed-paste delimiters, given back once it is written, so
-    // fill again until nothing fits once all input was handled.
     for lines in [16384, 1024, 64, 4, 1] {
         while terminal.input(paste(line.repeat(lines))).is_ok() {}
     }
@@ -827,24 +826,86 @@ async fn a_full_input_queue_refuses_input_and_drops_replies_but_runs_on() {
         }
         while terminal.input(paste("y".into())).is_ok() {}
     }
-    assert!(terminal.input(paste(line.clone())).is_err());
-    // The replies to the queries do not fit either: dropped and reported,
-    // and the terminal runs on.
-    screen_until(&terminal, |text| has_line(text, "query")).await;
-    let error = timeout(WAIT, async {
-        loop {
-            if let TerminalEvent::Error(error) = events.recv().await.unwrap() {
-                return error;
-            }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_input_queue_refuses_input_and_drops_replies_but_runs_on() {
+    let (terminal, mut events) = start(Size::new(40, 8)).await;
+    let go = trigger("queries");
+    // The shell reads nothing; a background job queries the terminal, twice,
+    // once the queue is full.
+    type_text(
+        &terminal,
+        &format!(
+            "stty -echo; echo sleeping; (while [ ! -e {go} ]; do sleep 0.02; done; \
+             printf '\\e[c%.0s' {{1..20}}; echo query; printf '\\e[6n%.0s' {{1..20}}; echo again) & \
+             sleep 30\r",
+            go = go.display()
+        ),
+    );
+    screen_until(&terminal, |text| has_line(text, "sleeping")).await;
+    let mut viewer = terminal.attach().unwrap();
+    let mut model = ScreenModel::default();
+    fill_input_queue(&terminal).await;
+    // Keys and pastes are refused; other input still applies.
+    assert!(
+        terminal
+            .input(InputEvent::Paste { text: "z".into() })
+            .is_err()
+    );
+    assert!(
+        terminal
+            .input(InputEvent::Key(KeyEvent::text('z')))
+            .is_err()
+    );
+    terminal.resize(Size::new(50, 8)).unwrap();
+    terminal
+        .input(InputEvent::Focus { focused: false })
+        .unwrap();
+    until(&mut viewer, &mut model, |_, frame| frame.cols == 50).await;
+    // The replies to the queries do not fit either: dropped and reported
+    // once, and the terminal runs on.
+    std::fs::write(&go, "").unwrap();
+    screen_until(&terminal, |text| has_line(text, "again")).await;
+    terminal.screen_text().await.unwrap(); // All output handled.
+    let _ = std::fs::remove_file(&go);
+    let mut errors = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let TerminalEvent::Error(error) = event {
+            errors.push(error);
         }
-    })
-    .await
-    .unwrap();
-    assert!(error.contains("replies"), "{error}");
+    }
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("replies"), "{errors:?}");
     assert!(!terminal.is_shut_down());
-    assert!(terminal.screen_text().await.is_ok());
     let mut viewer = terminal.attach().unwrap();
     assert!(timeout(WAIT, viewer.next()).await.unwrap().unwrap().full);
     terminal.shutdown().await;
     assert!(terminal.is_shut_down());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_killed_with_input_queued_is_reported_as_exited() {
+    let (terminal, mut events) = start(Size::new(40, 8)).await;
+    let go = trigger("kill");
+    // Output follows after the PTY stopped taking input; then the shell
+    // dies with input queued, which can no longer be written.
+    type_text(
+        &terminal,
+        &format!(
+            "stty -echo; echo waiting; while [ ! -e {go} ]; do sleep 0.02; done; \
+             head -c 60000 /dev/zero | tr '\\0' x; printf '\\e[c'; kill -9 $$\r",
+            go = go.display()
+        ),
+    );
+    screen_until(&terminal, |text| has_line(text, "waiting")).await;
+    let paste: String = format!("{}\n", "y".repeat(63)).repeat(4096);
+    terminal.input(InputEvent::Paste { text: paste }).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let status = exited(&mut events).await;
+    let _ = std::fs::remove_file(&go);
+    assert!(status.signal.is_some(), "{status:?}");
+    assert!(!terminal.is_shut_down());
+    assert!(terminal.screen_text().await.is_ok());
+    assert_eq!(terminal.exit_status(), Some(status));
 }

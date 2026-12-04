@@ -361,7 +361,8 @@ async fn read_loop(
 #[derive(Debug, Default)]
 struct InputState {
     pending: VecDeque<Vec<u8>>,
-    // Counts complete chunks until written, including the task's in-flight chunk.
+    // Bytes queued or in flight until written, plus room held by
+    // reservations and by the writer's credit. At most MAX_PENDING_INPUT.
     outstanding: usize,
     producer_closed: bool,
     stopped: bool,
@@ -473,14 +474,15 @@ impl Writer {
     /// Queues `bytes`, or fails without queueing any: with [`QueueFull`]
     /// when there is no room, or when the writer stopped.
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        // Nothing to write cannot fail, also after the writer stopped.
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let mut state = self.input.state.lock().unwrap();
         state.check()?;
         let credit = self.credit.min(bytes.len());
         if bytes.len() - credit > MAX_PENDING_INPUT - state.outstanding {
             return Err(QueueFull.into());
-        }
-        if bytes.is_empty() {
-            return Ok(());
         }
         self.credit -= credit;
         state.outstanding += bytes.len() - credit;

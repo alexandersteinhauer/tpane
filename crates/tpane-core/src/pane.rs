@@ -34,6 +34,7 @@ pub struct Pane {
     pub session: Session,
     exit_code: Option<u8>,
     dropped_replies: usize,
+    dropped_reported: bool,
     eof: bool,
     close_at: Option<Instant>,
     retry_at: Option<Instant>,
@@ -70,6 +71,7 @@ impl Pane {
             session,
             exit_code: None,
             dropped_replies: 0,
+            dropped_reported: false,
             eof: false,
             close_at: None,
             retry_at: None,
@@ -128,6 +130,7 @@ impl Pane {
             session,
             exit_code,
             dropped_replies: 0,
+            dropped_reported: false,
             eof: false,
             close_at: None,
             retry_at: None,
@@ -182,24 +185,36 @@ impl Pane {
     /// Writes the engine's replies to queries. Replies the input queue has
     /// no room for are dropped (a program that stops reading its input
     /// must not end the terminal) and counted; see
-    /// [`Pane::take_dropped_replies`].
+    /// [`Pane::take_dropped_replies`]. So are replies after the writer
+    /// stopped on an error, which it reports on the bus itself.
     fn replies(&mut self) -> Result<()> {
         let replies = self.engine.take_replies();
-        if !self.eof && self.exit_code.is_none() {
-            match self.writer.write(&replies) {
-                Err(error) if error.is::<transport::QueueFull>() => {
-                    self.dropped_replies += replies.len();
-                }
-                result => result?,
+        if replies.is_empty() || self.eof || self.exit_code.is_some() {
+            return Ok(());
+        }
+        match self.writer.write(&replies) {
+            Ok(()) => {
+                self.dropped_replies = 0;
+                self.dropped_reported = false;
             }
+            Err(error) if error.is::<transport::QueueFull>() => {
+                self.dropped_replies += replies.len();
+            }
+            Err(_stopped) => {}
         }
         Ok(())
     }
 
-    /// Bytes of replies dropped since the last call, because the input
-    /// queue was full.
+    /// Bytes of replies dropped for a full input queue since replies were
+    /// last written, once: then 0 until replies are written and dropped
+    /// again. A program that keeps querying is reported once, not per
+    /// query.
     pub fn take_dropped_replies(&mut self) -> usize {
-        std::mem::take(&mut self.dropped_replies)
+        if self.dropped_reported {
+            return 0;
+        }
+        self.dropped_reported = self.dropped_replies > 0;
+        self.dropped_replies
     }
 
     /// Reserves room in the input queue from other threads; see
